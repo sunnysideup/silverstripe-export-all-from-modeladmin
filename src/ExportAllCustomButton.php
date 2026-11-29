@@ -2,6 +2,7 @@
 
 namespace Sunnysideup\ExportAllFromModelAdmin;
 
+use League\Csv\Bom;
 use League\Csv\Writer;
 use LogicException;
 use Override;
@@ -79,7 +80,7 @@ class ExportAllCustomButton extends GridFieldExportButton
         $csvWriter = Writer::from(new SplTempFileObject());
         $csvWriter->setDelimiter($this->getCsvSeparator());
         $csvWriter->setEnclosure($this->getCsvEnclosure());
-        $csvWriter->setOutputBOM(\League\Csv\Bom::Utf8);
+        $csvWriter->setOutputBOM(Bom::Utf8);
 
         if (! Config::inst()->get(static::class, 'xls_export_disabled')) {
             $csvWriter->addFormatter(function (array $row) {
@@ -134,7 +135,6 @@ class ExportAllCustomButton extends GridFieldExportButton
         if (! $fieldOrFieldArray) {
             return '';
         }
-
         if (is_array($fieldOrFieldArray)) {
             $array = [];
             foreach ($fieldOrFieldArray as $key => $field) {
@@ -146,18 +146,17 @@ class ExportAllCustomButton extends GridFieldExportButton
                 $v .= $this->getDataRowForExportInner($item, $field);
                 $array[] = $v;
             }
-
             return implode($this->exportSeparator, array_filter($array));
-        } elseif (str_contains((string) $fieldOrFieldArray, '.')) {
-            return $this->fetchRelData($item, $fieldOrFieldArray);
-        } else {
-            $type = $this->fieldTypes($fieldOrFieldArray);
-            if (str_contains((string) $type, 'Boolean')) {
-                return (string) ($item->$fieldOrFieldArray ? 'Yes' : 'No');
-            }
-
-            return (string) $item->$fieldOrFieldArray;
         }
+
+        if (str_contains((string) $fieldOrFieldArray, '.')) {
+            return $this->fetchRelData($item, $fieldOrFieldArray);
+        }
+        $type = $this->fieldTypes($fieldOrFieldArray);
+        if (str_contains((string) $type, 'Boolean')) {
+            return (string) ($item->$fieldOrFieldArray ? 'Yes' : 'No');
+        }
+        return (string) $item->$fieldOrFieldArray;
     }
 
     protected function fetchRelData($item, string $fieldName): string
@@ -170,9 +169,7 @@ class ExportAllCustomButton extends GridFieldExportButton
         $classNameForArray = $this->classToSafeClass($className);
         // die($methodName . '.' . $foreignField . '.' . $relType . '.' . $className);
         $limit = Config::inst()->get(static::class, 'limit_to_lookups');
-        if (! isset($this->lookupTableCache[$classNameForArray])) {
-            $this->lookupTableCache[$classNameForArray] = $className::get()->limit($limit)->map('ID', $foreignField)->toArray();
-        }
+        $this->lookupTableCache[$classNameForArray] ??= $className::get()->limit($limit)->map('ID', $foreignField)->toArray();
 
         if ($foreignField === '' || $foreignField === '0') {
             throw new LogicException('no foreign field for ' . $fieldName . ' on ' . $item->ClassName . ' (' . $item->ID . ')');
@@ -187,77 +184,71 @@ class ExportAllCustomButton extends GridFieldExportButton
             }
 
             return $item->$fieldName . ' => ' . ($this->lookupTableCache[$classNameForArray][$id] ?? 'error' . $className::get()->byID($id)?->$foreignField);
-        } else {
-            $relName = $this->classToSafeClass($item->ClassName) . '_' . $fieldName;
-            $result = [];
-            // slow....
-            if ($relType === 'has_many') {
-                foreach ($item->$methodName()->column($foreignField) as $val) {
-                    $result[] = $val;
-                }
+        }
+        $relName = $this->classToSafeClass($item->ClassName) . '_' . $fieldName;
+        $result = [];
+        // slow....
+        if ($relType === 'has_many') {
+            foreach ($item->$methodName()->column($foreignField) as $val) {
+                $result[] = $val;
+            }
 
-                if (! isset($this->joinTableCache[$relName])) {
-                    // relation object details
-                    $rel = $item->$methodName();
-                    $this->joinTableCache[$relName] = [
-                        'foreign' => $rel->getForeignKey(), // e.g. MyExportRecordID
-                    ];
-                    // NB!!!!!!!!!!!!!!
-                    // local and foreign are swapped here on purpose
-                    $fieldRelatingToModelExported = $this->joinTableCache[$relName]['foreign'];
+            if (! isset($this->joinTableCache[$relName])) {
+                // relation object details
+                $rel = $item->$methodName();
+                $this->joinTableCache[$relName] = [
+                    'foreign' => $rel->getForeignKey(), // e.g. MyExportRecordID
+                ];
+                // NB!!!!!!!!!!!!!!
+                // local and foreign are swapped here on purpose
+                $fieldRelatingToModelExported = $this->joinTableCache[$relName]['foreign'];
 
-                    $list = $className::get()->limit($limit)->map('ID', $fieldRelatingToModelExported)->toArray();
-                    foreach ($list as $idOfRelatedItem => $idOfModelExported) {
-                        if (! isset($this->lookupTableCache[$relName][$idOfModelExported])) {
-                            $this->lookupTableCache[$relName][$idOfModelExported] = [];
-                        }
+                $list = $className::get()->limit($limit)->map('ID', $fieldRelatingToModelExported)->toArray();
+                foreach ($list as $idOfRelatedItem => $idOfModelExported) {
+                    $this->lookupTableCache[$relName][$idOfModelExported] ??= [];
 
-                        $this->lookupTableCache[$relName][$idOfModelExported][] = $idOfRelatedItem;
-                    }
-                }
-
-                if (! empty($this->lookupTableCache[$relName][$item->ID])) {
-                    foreach ($this->lookupTableCache[$relName][$item->ID] as $fieldRelatingToLookupRelation) {
-                        $result[] = $this->lookupTableCache[$classNameForArray][$fieldRelatingToLookupRelation] ?? '';
-                    }
-                }
-            } elseif ($relType === 'many_many') {
-                if (! isset($this->joinTableCache[$relName])) {
-                    // relation object details
-                    $rel = $item->$methodName();
-                    $this->joinTableCache[$relName] = [
-                        'table' => $rel->getJoinTable(), //e.g. MyExportRecord_MyManyManyRelationshipNam
-                        'local' => $rel->getLocalKey(), // e.g. MyRelationID
-                        'foreign' => $rel->getForeignKey(), // e.g. MyExportRecordID
-                    ];
-                    $joinTable = $this->joinTableCache[$relName]['table'];
-                    // NB!!!!!!!!!!!!!!
-                    // local and foreign are swapped here on purpose
-                    $fieldRelatingToModelExported = $this->joinTableCache[$relName]['foreign']; // e.g. MyExportRecordID
-                    $fieldRelatingToLookupRelation = $this->joinTableCache[$relName]['local']; // e.g. MyRelationID
-
-                    $limit = Config::inst()->get(static::class, 'limit_to_join_tables');
-                    $list = DB::query('SELECT "' . $fieldRelatingToModelExported . '", "' . $fieldRelatingToLookupRelation . '" FROM "' . $joinTable . '" LIMIT ' . $limit);
-                    foreach ($list as $row) {
-                        if (! isset($this->lookupTableCache[$joinTable][$row[$fieldRelatingToModelExported]])) {
-                            $this->lookupTableCache[$joinTable][$row[$fieldRelatingToModelExported]] = [];
-                        }
-
-                        $this->lookupTableCache[$joinTable][$row[$fieldRelatingToModelExported]][] = $row[$fieldRelatingToLookupRelation];
-                    }
-                } else {
-                    $joinTable = $this->joinTableCache[$relName]['table'];
-                }
-
-                if (! empty($this->lookupTableCache[$joinTable][$item->ID])) {
-                    foreach ($this->lookupTableCache[$joinTable][$item->ID] as $fieldRelatingToLookupRelation) {
-                        $result[] = $this->lookupTableCache[$classNameForArray][$fieldRelatingToLookupRelation] ?? '';
-                    }
+                    $this->lookupTableCache[$relName][$idOfModelExported][] = $idOfRelatedItem;
                 }
             }
 
-            return implode($this->exportSeparator, $result);
+            if (! empty($this->lookupTableCache[$relName][$item->ID])) {
+                foreach ($this->lookupTableCache[$relName][$item->ID] as $fieldRelatingToLookupRelation) {
+                    $result[] = $this->lookupTableCache[$classNameForArray][$fieldRelatingToLookupRelation] ?? '';
+                }
+            }
+        } elseif ($relType === 'many_many') {
+            if (! isset($this->joinTableCache[$relName])) {
+                // relation object details
+                $rel = $item->$methodName();
+                $this->joinTableCache[$relName] = [
+                    'table' => $rel->getJoinTable(), //e.g. MyExportRecord_MyManyManyRelationshipNam
+                    'local' => $rel->getLocalKey(), // e.g. MyRelationID
+                    'foreign' => $rel->getForeignKey(), // e.g. MyExportRecordID
+                ];
+                $joinTable = $this->joinTableCache[$relName]['table'];
+                // NB!!!!!!!!!!!!!!
+                // local and foreign are swapped here on purpose
+                $fieldRelatingToModelExported = $this->joinTableCache[$relName]['foreign']; // e.g. MyExportRecordID
+                $fieldRelatingToLookupRelation = $this->joinTableCache[$relName]['local']; // e.g. MyRelationID
+
+                $limit = Config::inst()->get(static::class, 'limit_to_join_tables');
+                $list = DB::query('SELECT "' . $fieldRelatingToModelExported . '", "' . $fieldRelatingToLookupRelation . '" FROM "' . $joinTable . '" LIMIT ' . $limit);
+                foreach ($list as $row) {
+                    $this->lookupTableCache[$joinTable][$row[$fieldRelatingToModelExported]] ??= [];
+
+                    $this->lookupTableCache[$joinTable][$row[$fieldRelatingToModelExported]][] = $row[$fieldRelatingToLookupRelation];
+                }
+            } else {
+                $joinTable = $this->joinTableCache[$relName]['table'];
+            }
+
+            if (! empty($this->lookupTableCache[$joinTable][$item->ID])) {
+                foreach ($this->lookupTableCache[$joinTable][$item->ID] as $fieldRelatingToLookupRelation) {
+                    $result[] = $this->lookupTableCache[$classNameForArray][$fieldRelatingToLookupRelation] ?? '';
+                }
+            }
         }
+        return implode($this->exportSeparator, $result);
     }
 
     protected function fieldTypes($fieldName)
